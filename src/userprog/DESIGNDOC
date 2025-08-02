@@ -1,0 +1,354 @@
+             +--------------------------+
+             |          CS 212          |
+             | PROJECT 2: USER PROGRAMS |
+             |     DESIGN DOCUMENT      |
+             +--------------------------+
+
+---- GROUP ----
+
+>> Fill in the names and email addresses of your group members.
+
+Kyler Shu <kylershu@stanford.edu>
+Ian Ye <ianye@stanford.edu>
+
+---- PRELIMINARIES ----
+
+>> If you have any preliminary comments on your submission, notes for the
+>> TAs, or extra credit, please give them here.
+
+>> Please cite any offline or online sources you consulted while
+>> preparing your submission, other than the Pintos documentation, course
+>> text, lecture notes, and course staff.
+
+               ARGUMENT PASSING
+               ================
+
+---- DATA STRUCTURES ----
+
+>> A1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+In thread.h,
+
+#define MAX_ARGC 2048
+	Limits the number of arguments we will parse from the command line.
+
+#define FD_MAX INT_MAX
+	Limits the number of files that can be opened in the lifetime of a process.
+
+
+struct child_info {
+   tid_t tid;
+   struct thread* t;
+   struct child_info* next;
+   struct semaphore child_sema;
+   int exit_status; 
+   bool load_status;
+};
+
+The child_info struct stores a parent thread’s children in a linked list, so 
+information can be accessed even if the child has terminated.
+
+struct thread
+  {
+...
+#ifdef USERPROG
+    /* Owned by userprog/process.c. */
+    uint32_t *pagedir;                  /* Page directory. */
+    struct thread* parent;
+    struct child_info* children;
+    struct semaphore load_sema;
+#endif
+...
+  };
+
+The additions to the thread struct allow for synchronization between 
+parent/child threads.
+
+---- ALGORITHMS ----
+
+>> A2: Briefly describe how you implemented argument parsing.  How do
+>> you arrange for the elements of argv[] to be in the right order?
+>> How do you avoid overflowing the stack page?
+We first do a pass of strtok_r() to tokenize the command line input and count 
+argc. We impose a limit of 2048 arguments, since at minimum length this would 
+be 4KB. To prevent overflowing the thread’s stack page, we dynamically allocate
+this memory onto the heap and free it once we have passed the arguments. Since 
+we have read in all the elements, we can then push them onto the call stack by 
+looping in reverse order. 
+
+---- RATIONALE ----
+
+>> A3: Why does Pintos implement strtok_r() but not strtok()?
+Internally, strtok() uses a static buffer to keep track of its position in the 
+string being parsed, but this is not thread-safe because it could get destroyed
+by another thread calling strtok() from another context. Thus, we use 
+strtok_r() to ensure that each thread stores its position internally.
+
+>> A4: In Pintos, the kernel separates commands into a executable name
+>> and arguments.  In Unix-like systems, the shell does this
+>> separation.  Identify at least two advantages of the Unix approach.
+Parsing the commands at the user-level shell insulates bad user behavior to 
+just the shell instead of the OS kernel, which the entire computer depends on.
+Parsing at the shell level also saves us from having to trap into kernel mode 
+just to parse strings, which is a time consuming context switch.
+
+
+                 SYSTEM CALLS
+                 ============
+
+---- DATA STRUCTURES ----
+
+>> B1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+struct fd_elem {
+   struct file* file;
+   int fd;
+   struct list_elem elem; 
+};
+This struct allows us to maintain a linked list of file descriptors.
+  
+struct thread {
+...
+   struct list fd_list;
+    struct file* executable;
+    int next_fd;
+...
+}
+
+These additions to the thread struct keep track of open and executable files.
+
+>> B2: Describe how file descriptors are associated with open files.
+>> Are file descriptors unique within the entire OS or just within a
+>> single process?
+
+Each of our file descriptors keeps a pointer to its respective open file in the
+struct. File descriptors are only unique to a single process, as different 
+processes can have the same file open with different descriptor ints associated
+with them.
+
+---- ALGORITHMS ----
+
+>> B3: Describe your code for reading and writing user data from the
+>> kernel.
+
+When we read/write user data from the kernel, we make sure to validate the 
+memory before dereferencing the value (and not in the page fault handler). We 
+do this for every pointer used in the syscall, including the syscall number 
+pointer, the three argument pointers, and any other pointers that are used (for
+example buffer pointer for write, which is stored inside one of the argument 
+pointers). We also check the start and end of each pointer, since it could 
+point to a memory that begins in valid memory but ends somewhere else. We do, 
+however, do one final validation in the page fault handler for any user 
+supplied pointer that led to a page fault, to handle pointers that never go 
+through the syscall interface. 
+
+>> B4: Suppose a system call causes a full page (4,096 bytes) of data
+>> to be copied from user space into the kernel.  What is the least
+>> and the greatest possible number of inspections of the page table
+>> (e.g. calls to pagedir_get_page()) that might result?  What about
+>> for a system call that only copies 2 bytes of data?  Is there room
+>> for improvement in these numbers, and how much?
+
+Worst case scenario for each would be to check byte by byte - so 4096 calls to
+get_page() for a 4096 byte buffer, and 2 calls for 2 bytes. If we check the 
+first and last bytes only, we can reduce this to two calls for both of them. 
+The least, in theory, is actually one call, if we can validate a page at a 
+time, and all of the data lies in a single page.
+
+>> B5: Briefly describe your implementation of the "wait" system call
+>> and how it interacts with process termination.
+
+The wait system call is a wrapper for process_wait(int pid), which waits for 
+the child process with tid == pid to terminate, then returns its exit status.
+If the child process has already exited and/or been waited on, then it returns
+-1. It waits by downing the semaphore of the associated child info struct. When
+it’s awakened, it removes struct from the child_info list so that we cannot 
+wait on it again.
+
+When a process exits, it sets the exit status of its child_info struct, then 
+ups the semaphore before destroying the thread so that the waiting process can
+continue and access the updated exit_status.
+
+>> B6: Any access to user program memory at a user-specified address
+>> can fail due to a bad pointer value.  Such accesses must cause the
+>> process to be terminated.  System calls are fraught with such
+>> accesses, e.g. a "write" system call requires reading the system
+>> call number from the user stack, then each of the call's three
+>> arguments, then an arbitrary amount of user memory, and any of
+>> these can fail at any point.  This poses a design and
+>> error-handling problem: how do you best avoid obscuring the primary
+>> function of code in a morass of error-handling?  Furthermore, when
+>> an error is detected, how do you ensure that all temporarily
+>> allocated resources (locks, buffers, etc.) are freed?  In a few
+>> paragraphs, describe the strategy or strategies you adopted for
+>> managing these issues.  Give an example.
+
+We abstracted the memory validation to the function void
+is_valid_vaddr(const void *ptr, size_t length), which validates a pointer and 
+exits if the pointer is not a valid pointer for the user process (if not mapped
+or in kernel address space). This function is called any time we deal with a 
+user supplied address. This includes the syscall number and the three 
+arguments, which we validate BEFORE invoking the syscall to reduce clutter in
+the syscall; it includes validating any pointers stored inside those arguments
+(such as buffer in read/write) before the syscall as well; it also involves
+invoking it in the page fault handler for user supplied pointers that never go
+through a system call.
+
+At a high level, we ensure that all allocated resources are freed during an
+error by ensuring that all user-level errors invoke the exit syscall, where we
+free said resources. We ensure that all memory is freed by moving the memory
+clean up processes to both thread_exit () and process_exit (), which are called
+whenever an error occurs and a process exits. Specifically, we malloc two sets
+of data - the child_info structs and the file directory list. Both are owned by
+the thread, so it can simply free them. We have two locks in use - one for each
+thread, and global lock for the file system. We release the file_lock if the
+current thread owns it before we call thread_exit (). As for thread locks, we
+release them during thread_exit (). 
+
+To give an example, suppose that a call to write has an invalid buffer. It will
+grab the file_lock, but then the call to is_valid_vaddr(void *ptr) will cause 
+it to exit. On this exit, we check whether the thread holds the file_lock, and 
+we release it. Then on exit, we will go through each of the thread’s child_info 
+structs, free them, then close all of the files the thread opened, and free the
+associated fd_elem structs as well. 
+
+
+---- SYNCHRONIZATION ----
+
+>> B7: The "exec" system call returns -1 if loading the new executable
+>> fails, so it cannot return before the new executable has completed
+>> loading.  How does your code ensure this?  How is the load
+>> success/failure status passed back to the thread that calls "exec"?
+
+Our code ensures all of this via a child_info struct, which contains 
+information about the child, including a semaphore and a load status. The 
+parent thread downs the semaphore and waits until the child has finished 
+loading and ups the semaphore AFTER updating the load_status value, ensuring
+that upon wakeup, the parent thread sees the correct load_status.
+
+>> B8: Consider parent process P with child process C.  How do you
+>> ensure proper synchronization and avoid race conditions when P
+>> calls wait(C) before C exits?  After C exits?  How do you ensure
+>> that all resources are freed in each case?  How about when P
+>> terminates without waiting, before C exits?  After C exits?  Are
+>> there any special cases?
+
+Going over every possible ordering of exit and wait:
+If wait is called before C exits, then it will wait on the semaphore in the
+child_info struct for C. Once C exits, then wait will be able to run and access
+exit_status. If wait is called after C exits, then it will simply return the 
+exit status in the associated child_info struct. In either case, we remove the
+child_info struct from the list so that we cannot wait on it again, ensuring
+that we free it. 
+
+At a high level, we ensure all resources are freed through this child_info
+struct - all the information that the parent needs to know about the child is
+inside of its own thread. That means that if C terminates, we can still access
+information about C after the thread has been freed. And when the parent 
+exits, all of the remaining child_info structs are freed anyways, so it does
+not matter what the order was between termination and waiting.
+
+So, if P terminates without waiting before C exits, we’ll free the child_info
+structs of P, but C will be fine, and can exit and free its own resources on
+its own. If it’s the other way around and P terminates after C exited without
+waiting, then there’s nothing special that needs to be done, either, that
+doesn’t happen in the thread_exit cleanup.
+
+A special case to consider is with the termination of a process WHILE wait is
+executing. We must ensure that when the semaphore is awakened, the parent 
+thread that woke up sees the correct information in its child_info struct. Our 
+use of the semaphore protects all of that. If a process is terminated before 
+the semaphore downs. Then the parent will sleep, and we wait for the child’s 
+exit to update all relevant information, and then wake up. 
+
+A last thing to consider was the termination of a process that was waited on 
+via the kernel, (and not through exit syscall). Like before, to ensure that 
+everything was freed properly, we free everything in thread_exit() rather than
+the syscall exit(), so that correct freeing happens in those situations as 
+well. 
+
+---- RATIONALE ----
+
+>> B9: Why did you choose to implement access to user memory from the
+>> kernel in the way that you did?
+
+We created a helper function for validating accesses to user memory to avoid 
+repetitive code. One of the challenges with this design is checking that both
+the beginning and the end of the memory being accessed is valid, for all types
+of values being passed in. Thus, we require a size parameter to check the ends
+of the address - one such case where this is important is with strings, where
+the char * itself could be inside valid memory, but the string overflows into
+invalid memory. 
+
+We chose the route of checking the pointer before any page faults occur, 
+because it allows us to easily interact with our exit syscall, where we 
+cleanly can pass in exit status -1 for any invalid memory address. In the case 
+where a page fault is inevitable, like when a user tries to dereference a bad 
+pointer, we handle this case separately in the page fault handler, which still
+interfaces with our exit syscall to cleanly exit with a status of -1. 
+
+
+>> B10: What advantages or disadvantages can you see to your design
+>> for file descriptors?
+
+Our implementation for file descriptors was a linked list on the heap, where 
+the thread stores only the list struct, and each list elem is stored on the
+heap.
+
+Advantages:
+Our implementation minimizes the amount of data we store on the stack, which 
+allows for any amount of files to be open (until malloc fails, or we reach 
+INT_MAX file descriptors, which is very unlikely to happen). We also don’t 
+have to resize any data structure, which is very inefficient. 
+
+By also not reusing file descriptors, we become more efficient when closing 
+and opening files, since we don’t have to look for our “lowest available file 
+descriptor”, which would involve iteration over the linked list. 
+
+Disadvantages:
+Our implementation makes lookups inefficient compared to a hash table or array.
+Each time we need a file by its file descriptor, we loop through the list - 
+O(n) worst case - whereas with an array, we could have the fd be the index and
+have an O(1) lookup.  
+
+A disadvantage of not reusing file descriptors once files close is the limit 
+on total opens in the lifetime of a file, which is at INT_MAX. We could always
+run out of memory on the heap, too, which would cause an open to fail. 
+
+>> B11: The default tid_t to pid_t mapping is the identity mapping.
+>> If you changed it, what advantages are there to your approach?
+
+We did not change the mapping - we used tids and pids interchangeably.
+
+               SURVEY QUESTIONS
+               ================
+
+Answering these questions is optional, but it will help us improve the
+course in future quarters.  Feel free to tell us anything you
+want--these questions are just to spur your thoughts.  You may also
+choose to respond anonymously in the course evaluations at the end of
+the quarter.
+
+>> In your opinion, was this assignment, or any one of the three problems
+>> in it, too easy or too hard?  Did it take too long or too little time?
+We thought it was a balanced assignment.
+
+>> Did you find that working on a particular part of the assignment gave
+>> you greater insight into some aspect of OS design?
+Yes, I think implementing exec, wait, and exit made me learn a lot more about
+how parent and child threads interact.
+
+>> Is there some particular fact or hint we should give students in
+>> future quarters to help them solve the problems?  Conversely, did you
+>> find any of our guidance to be misleading?
+No.
+
+>> Do you have any suggestions for the TAs to more effectively assist
+>> students, either for future quarters or the remaining projects?
+No.
+
+>> Any other comments?
+No.

@@ -1,0 +1,420 @@
+            +--------------------+
+            |        CS 212      |
+            | PROJECT 1: THREADS |
+            |   DESIGN DOCUMENT  |
+            +--------------------+
+
+---- GROUP ----
+
+>> Fill in the names and email addresses of your group members.
+
+Kyler Shu <kylershu@stanford.edu>
+Ian Ye <ianye@stanford.edu>
+
+---- PRELIMINARIES ----
+
+>> If you have any preliminary comments on your submission, notes for the
+>> TAs, or extra credit, please give them here.
+
+>> Please cite any offline or online sources you consulted while
+>> preparing your submission, other than the Pintos documentation, course
+>> text, lecture notes, and course staff.
+
+                 ALARM CLOCK
+                 ===========
+
+---- DATA STRUCTURES ----
+
+>> A1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+Stores the key properties of a sleeping thread so that the interrupt handler 
+has the necessary info to wake up the thread when appropriate. 
+
+ struct sleep_data 
+ {
+   struct list_elem elem; 
+   int64_t wake_time;
+   struct semaphore sema;
+ };
+
+
+Changed thread structure to include the sleep_data struct so that sleep_data 
+isn’t stored on the stack
+
+  struct thread
+  {
+    …
+    struct sleep_data sleep_data;
+    …
+  };
+
+
+Uses the existing list structure to store a list of sleeping threads, sorted by
+waking time.
+  static struct list sleep_list; 
+
+
+
+
+---- ALGORITHMS ----
+
+>> A2: Briefly describe what happens in a call to timer_sleep(),
+>> including the effects of the timer interrupt handler.
+
+timer_sleep() inserts the thread into the list of sleeping threads sorted by 
+wake time, and then uses a semaphore to block the thread. The function 
+disables interrupts before accessing the list in order to prevent race 
+conditions and reenables when done (prevents other threads 
+from adding to the list while it’s currently inserting).
+
+>> A3: What steps are taken to minimize the amount of time spent in
+>> the timer interrupt handler?
+We ensure that the threads are inserted into the linked list of sleeping 
+threads in an ascending order of wake time. This way, the timer interrupt 
+handler only has to look at the start of the list at every tick instead 
+of looking through the entire list. 
+
+
+
+---- SYNCHRONIZATION ----
+
+>> A4: How are race conditions avoided when multiple threads call
+>> timer_sleep() simultaneously?
+The function disables interrupts before accessing the list while adding new 
+elements and reenables when done to ensure that the insertion is uninterrupted 
+and only one thread can access it at a time.
+
+
+>> A5: How are race conditions avoided when a timer interrupt occurs
+>> during a call to timer_sleep()?
+Same way - by disabling interrupts during the critical section of 
+timer_sleep(), we prevent the interrupt handler from interfering 
+while inserting into our linked list, guaranteeing that the list 
+is not accessed by the interrupt handler while timer_sleep() is 
+running and thus preventing any race conditions. 
+
+---- RATIONALE ----
+
+>> A6: Why did you choose this design?  In what ways is it superior to
+>> another design you considered?
+Another design we considered was an unordered list for the sleeping threads. 
+This would result in faster inserts, but at each tick would require searching 
+the entire sleeping list for threads that need to be woken up.
+
+We considered designing our sleep_data struct to include the thread, instead of
+the other way around. However, that would make sleep_data be defined on the 
+stack rather than on the thread itself, which is risky.
+
+             PRIORITY SCHEDULING
+             ===================
+
+---- DATA STRUCTURES ----
+
+>> B1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+
+Updated the thread struct to include the thread it donated its priority to, a 
+list of threads that donated a priority to it, and its position in another 
+thread’s donation_list.
+ 
+struct thread
+  {
+    …,
+    struct list_elem donee_elem;
+    struct thread* donee;
+    struct list donation_list;
+}
+
+Updated semaphore struct to include the highest priority among its waiter 
+threads. Helpful for sorting. 
+
+struct semaphore 
+  {
+    unsigned value;             /* Current value. */
+    struct list waiters;        /* List of waiting threads. */
+    int highest_prio;
+  };
+
+>> B2: Explain the data structure used to track priority donation.
+>> Use ASCII art to diagram a nested donation.  (Alternately, submit a
+>> .png file.)
+We track priority donation in each thread by keeping a list of the threads that 
+are donating priority to it (could be many), and the thread it is donating to 
+(zero or one).
+
+THREAD H (priority = 3): 
+  donation list: [ ],	
+  effective_priority: 3 
+  Donee= M ---------------+
+  waiting on L2           |
+                          |
+THREAD M (priority = 2): <+
+  donation list: [H]     
+  effective_priority: 3 
+  Donee = L --------------+
+  holds L2                |  
+  waiting on L1           |
+                          |
+THREAD L (priority = 1): <+
+  donation list: [H, M]  
+  effective_priority: 3 
+  Donee = 
+  holds L1
+
+---- ALGORITHMS ----
+
+>> B3: How do you ensure that the highest priority thread waiting for
+>> a lock, semaphore, or condition variable wakes up first?
+
+We keep the semaphore waiters list sorted by descending effective priorities, 
+and then pop off the start of the list to determine which thread to wake up. 
+
+>> B4: Describe the sequence of events when a call to lock_acquire()
+>> causes a priority donation.  How is nested donation handled?
+
+struct thread* holder = lock->holder;
+  if (holder->eff_priority < cur->eff_priority)
+  {
+    cur->donee = holder;
+    holder->eff_priority = cur->eff_priority;
+    list_insert_ordered(&holder->donation_list, &cur->donee_elem, 
+                        priority_less, NULL);
+  }
+
+Cur attempts to acquire the thread, and donates its effective priority to the 
+holder, updating all the required structs.
+
+        //propagate through the chain of donations
+        while (is_thread(holder -> donee))
+        {
+          cur = holder;
+          holder = holder->donee;
+          holder->eff_priority = cur->eff_priority;
+        }
+
+Then while the holder is also a donor, we propagate down the effective 
+priority, handling nested donations.
+
+>> B5: Describe the sequence of events when lock_release() is called
+>> on a lock that a higher-priority thread is waiting for.
+
+struct list_elem *e;
+for (e = list_begin (&lock->semaphore.waiters); 
+      e != list_end (&lock->semaphore.waiters); e = list_next (e))
+
+We iterate over the list of waiters
+  {
+    struct thread* cur = list_entry(e, struct thread, elem);
+    if (cur->eff_priority > holder->priority)
+    {
+      cur->donee = NULL;
+      list_remove(&cur->donee_elem);
+    }
+
+If they have donated before, meaning their effective priority was bigger than 
+the holder’s original priority, we remove it from the list of priority 
+donors in the donee thread.
+
+  }
+  if (list_empty(&holder->donation_list)) 
+  {
+    holder->eff_priority = holder->priority;
+  } 
+
+If the holder has no donors left, it reverts to the original priority.
+
+  else 
+  {
+    list_sort(&holder->donation_list, priority_less, NULL);
+    struct thread *highest_prio = list_entry(
+              list_front(&holder->donation_list), struct thread, donee_elem);
+    holder->eff_priority = highest_prio->eff_priority;
+  }
+
+Else, we re-sort the holder’s donor list and take the highest effective 
+priority in that list and update the holder’s effective priority to it. 
+
+---- SYNCHRONIZATION ----
+
+>> B6: Describe a potential race in thread_set_priority() and explain
+>> how your implementation avoids it.  Can you use a lock to avoid
+>> this race?
+
+Thread_set_priority touches priorities, which are used and updated by both the 
+semaphores and the interrupt handlers themselves (through yield). Thus, we 
+cannot use locks because it shares info with interrupt handlers, and must 
+disable interrupts and re-enable when the function is over.
+
+---- RATIONALE ----
+
+>> B7: Why did you choose this design?  In what ways is it superior to
+>> another design you considered?
+
+One thing that we considered was to hold the effective priorities in a list of 
+the numbers themselves, not via a list of threads who donated their effective 
+priorities. However, this would cause inefficiencies when releasing the lock, 
+as finding the threads to release would require too much overhead or be nearly 
+impossible. Instead the list provides a clean way to keep track of donors, and 
+release them when necessary.
+
+We also thought about eliminating the original priority and instead including 
+the original thread inside of the donation list, but this caused complications 
+with regards to set_priority -  if we run set_priority, we’d have to move its 
+position in its own donation list, which is more overhead than keeping the 
+original priority separate.
+
+              ADVANCED SCHEDULER
+              ==================
+
+---- DATA STRUCTURES ----
+
+>> C1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+We use this typedef to help differentiate between when we are using the 32 bit 
+int as a true int or a floating point in 17.14 form.
+  typedef int fp17_14;
+
+This array of 64 lists is our implementation of the multilevel ready queues by 
+priority.
+  static struct list mlfqs [64];
+
+Saves the global values of the number of ready threads and load average.
+  static int ready_threads;
+  static fp17_14 load_avg;
+
+Statically saves the fractions 59/60 and 1/60 so that they do not need to be 
+recalculated every time we update load_avg.
+  static fp17_14 frac5960;
+  static fp17_14 frac0160;
+
+Added a variable in the thread struct to store each thread’s recent cpu value
+  struct thread
+  {
+    fp17_14 recent_cpu;
+  }
+
+---- ALGORITHMS ----
+
+>> C2: Suppose threads A, B, and C have nice values 0, 1, and 2.  Each
+>> has a recent_cpu value of 0.  Fill in the table below showing the
+>> scheduling decision and the priority and recent_cpu values for each
+>> thread after each given number of timer ticks:
+
+timer  recent_cpu  priority   thread
+ticks   A   B   C   A   B   C   to run
+-----  --  --  --  --  --  --   ------
+ 0      0   0   0  63  61  59     A
+ 4      4   0   0  62  61  59     A
+ 8      8   0   0  61  61  59     B
+12      8   4   0  61  60  59     A
+16      12  4   0  60  60  59     B
+20      12  8   0  60  59  59     A
+24      16  8   0  59  59  59     C
+28      16  8   4  59  59  58     B
+32      16  12  4  59  58  58     A
+36      20  12  4  58  58  58     C
+
+
+>> C3: Did any ambiguities in the scheduler specification make values
+>> in the table uncertain?  If so, what rule did you use to resolve
+>> them?  Does this match the behavior of your scheduler?
+The scheduler doesn’t specify whether we need to yield on equal priorities or 
+not. We implemented it so it does, and I used this rule in the table. More 
+specifically, I push to the end of the list for each priority and schedule the 
+front thread of the list with highest priority. 
+
+Unrelated to the table since we don’t reach a second, the scheduler does not 
+specify whether, on each second, we should increment recent-cpu and then 
+recalculate it using the formula, or vice versa. We implemented it before the 
+recalculation. 
+
+>> C4: How is the way you divided the cost of scheduling between code
+>> inside and outside interrupt context likely to affect performance?
+
+Having more cost of schedule inside of interrupt context is likely to slow down 
+performance since it pauses all execution of thread functions until it's done. 
+The way we divided the cost of scheduling reflects this, as we leave the 
+priority recalculations to be done in schedule (). However, the recent-cpu and 
+load_avg calculations must be done in thread_tick(), since they must update 
+every second and depend on their previous values. Priorities can be calculated 
+on the go.
+
+---- RATIONALE ----
+
+>> C5: Briefly critique your design, pointing out advantages and
+>> disadvantages in your design choices.  If you were to have extra
+>> time to work on this part of the project, how might you choose to
+>> refine or improve your design?
+
+We chose to implement our multilevel feedback queue as 64 separate lists as 
+opposed to one list. A disadvantage of this is the higher constant time to get 
+the next thread to run, and it adds more cost to recalculating priorities, 
+where we have the remove from it's original list and add into the correct one, 
+compared to a large ready list, where we wouldn't have
+to do anything if the relative ordering is the same. However, the advantage is 
+that it is faster and easier to round robin between threads of equal priority, 
+and overall more transparent to the reader in our opinion. Insertions are also 
+more efficient, since order doesn't matter within each list.
+
+Another design choice mentioned above is that we recalculate priorities on 
+schedule call, instead of in thread_tick. This actually makes us recalculate 
+priorities more than we need to for every thread, since for all non-running 
+threads, their recent-cpu is updated once per second, and schedule is called 
+once per four ticks. Recalculation is expensive, since we loop through 
+all_list, so there is a big tradeoff. On the bright side, this should help 
+reduce the time in the interrupt handler. Future improvement would be to 
+scheduler to only recalculate priorities for threads whose recent_cpus 
+have changed. 
+
+
+>> C6: The assignment explains arithmetic for fixed-point math in
+>> detail, but it leaves it open to you to implement it.  Why did you
+>> decide to implement it the way you did?  If you created an
+>> abstraction layer for fixed-point math, that is, an abstract data
+>> type and/or a set of functions or macros to manipulate fixed-point
+>> numbers, why did you do so?  If not, why not?
+We implemented an abstraction layer for fixed-point math using a typedef and a 
+set of functions to make it clear when we were working with real ints versus 
+17.14 floating points represented in ints. This helped us avoid and debug 
+mistakes when performing arithmetic involving floating points, overall making 
+the code more human readable.
+
+               SURVEY QUESTIONS
+               ================
+
+Answering these questions is optional, but it will help us improve the
+course in future quarters.  Feel free to tell us anything you
+want--these questions are just to spur your thoughts.  You may also
+choose to respond anonymously in the course evaluations at the end of
+the quarter.
+
+>> In your opinion, was this assignment, or any one of the three problems
+>> in it, too easy or too hard?  Did it take too long or too little time?
+We thought it was fair, but at the beginning, it felt like we had to implement 
+things that were taught in later lectures, but by the time we finish those 
+lectures, we don't have enough time to actually finish the assignment.
+
+>> Did you find that working on a particular part of the assignment gave
+>> you greater insight into some aspect of OS design?
+Yes, I feel like I was not super clear on how race conditions worked in 
+practice but I think this assignment helped.
+
+>> Is there some particular fact or hint we should give students in
+>> future quarters to help them solve the problems?  Conversely, did you
+>> find any of our guidance to be misleading?
+I think the instructions were sufficient. However, I think that race conditions
+should be more explicity tested in the tests. Most times even if we are not
+accounting for them, tests, even in jitter, pass.
+
+>> Do you have any suggestions for the TAs to more effectively assist
+>> students, either for future quarters or the remaining projects?
+No.
+
+>> Any other comments?
+No.

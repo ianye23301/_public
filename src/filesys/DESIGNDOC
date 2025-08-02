@@ -1,0 +1,333 @@
+            +-------------------------+
+             |         CS 212          |
+             | PROJECT 4: FILE SYSTEMS |
+             |     DESIGN DOCUMENT     |
+             +-------------------------+
+
+---- GROUP ----
+
+>> Fill in the names and email addresses of your group members.
+
+Kyler Shu <kylershu@stanford.edu>
+Ian Ye <ianye@stanford.edu>
+
+---- PRELIMINARIES ----
+
+>> If you have any preliminary comments on your submission, notes for the
+>> TAs, or extra credit, please give them here.
+
+>> Please cite any offline or online sources you consulted while
+>> preparing your submission, other than the Pintos documentation, course
+>> text, lecture notes, and course staff.
+
+             INDEXED AND EXTENSIBLE FILES
+             ============================
+
+---- DATA STRUCTURES ----
+
+>> A1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+static uint8_t zero_sector[BLOCK_SECTOR_SIZE];
+	Buffer of zeroes that we use to zero out cache lines when needed.
+
+struct lock extend_lock;
+	Lock for file extension.
+
+#define DIRECT_BLOCKS 123
+#define INDIRECT_BLOCKS 128
+#define MAX_BLOCKS 124+128+(128*128)
+	Constants for our indexed file blocks.
+
+
+struct inode 
+  {
+    struct list_elem elem;              /* Element in inode list. */
+    block_sector_t sector;              /* Sector number of disk location. */
+    int open_cnt;                       /* Number of openers. */
+    bool removed;                       /* True if deleted, false otherwise. */
+    int deny_write_cnt;                 /* 0: writes ok, >0: deny writes. */
+    bool is_dir;                        /* Whether this inode is a directory */
+    struct lock dir_lock;               /* Lock protecting directory operations
+                                           if it is a directory */
+  };
+
+In-memory inode that stores the sector that points to the real data along with 
+other metadata.
+
+
+struct inode_disk
+{
+    off_t length;                       /* File size in bytes. */
+    unsigned magic;                     /* Magic number. */
+    bool is_dir;                        /* Inode is a directory */
+    uint8_t unused[3];                  /* Padding to align to 4 bytes */ // 3
+
+    block_sector_t direct[DIRECT_BLOCKS];
+    block_sector_t indirect;
+    block_sector_t double_indirect;
+};
+
+On-disk inode that stores where the blocks of a file are located.
+
+>> A2: What is the maximum size of a file supported by your inode
+>> structure?  Show your work.
+With 512 bytes as the size of each block, 
+total size = 512 * (123 + 128 + 128x128) = 8.5 MB, which is at least the size 
+of the file system partition as required.
+
+
+---- SYNCHRONIZATION ----
+
+>> A3: Explain how your code avoids a race if two processes attempt to
+>> extend a file at the same time.
+In our inode_write_at function we have a inode_grow helper that extends a file. 
+We lock around the call to this function so that extended a file and writing in
+the newly extended section is atomic.
+
+>> A4: Suppose processes A and B both have file F open, both
+>> positioned at end-of-file.  If A reads and B writes F at the same
+>> time, A may read all, part, or none of what B writes.  However, A
+>> may not read data other than what B writes, e.g. if B writes
+>> nonzero data, A is not allowed to see all zeros.  Explain how your
+>> code avoids this race.
+We avoid this race through synchronization of our buffer cache and the extension 
+lock, in which the writer acquires the shared lock protecting the contents of 
+the buffer in exclusive mode, and the reader can acquire it in shared mode. 
+Thus, A will never read data that was not what B writes or zeroes, since the 
+locks prevent reading of garbage data.
+
+>> A5: Explain how your synchronization design provides "fairness".
+>> File access is "fair" if readers cannot indefinitely block writers
+>> or vice versa.  That is, many processes reading from a file cannot
+>> prevent forever another process from writing the file, and many
+>> processes writing to a file cannot prevent another process forever
+>> from reading the file.
+We implement a new sharedlk synchronization abstraction that allows for either 
+multiple shared readers or one exclusive writer. In our implementation, we 
+prevent writer starvation such that once a writer is trying to acquire in 
+exclusive mode, no new readers can acquire in shared mode. Thus, waiting to 
+write is bounded. We use this sharedlk in the cache that all file reads and 
+writes pass through.
+
+---- RATIONALE ----
+
+>> A6: Is your inode structure a multilevel index?  If so, why did you
+>> choose this particular combination of direct, indirect, and doubly
+>> indirect blocks?  If not, why did you choose an alternative inode
+>> structure, and what advantages and disadvantages does your
+>> structure have, compared to a multilevel index?
+Our inode structure is a multilevel index. We chose to have as many direct 
+blocks as possible and only one indirect and one doubly indirect block, since 
+direct blocks are the fastest to access. However, we knew we still needed at 
+least one doubly indirect block to meet the requirements for maximum file size,
+so within those constraints we minimized the amount of indirection so that 
+smaller files could have as fast access as possible.
+
+                SUBDIRECTORIES
+                ==============
+
+---- DATA STRUCTURES ----
+
+>> B1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+struct inode 
+  {
+    …	               
+    bool is_dir;                    /* Whether this inode is a directory */
+    struct lock dir_lock;  		    /* Lock protecting directory operations if 
+                                       it is a directory */
+  };
+
+Updated to recognize inodes as files or directories. 
+
+
+---- ALGORITHMS ----
+
+>> B2: Describe your code for traversing a user-specified path.  How
+>> do traversals of absolute and relative paths differ?
+
+The function parse_filepath takes a user-specified path and parses it, storing
+the actual file name / directory name into the buffer filename[NAME_MAX + 1], 
+and returning its parent directory. 
+
+We first begin by checking if the path is simply the root directory, which we 
+treat as a special case. This is because we do not allow trailing slashes in 
+our paths, with the exception of the root directory. We then decide if the 
+starting directory should be the process’ current working directory, or the 
+root directory, depending on whether the path begins with a ‘/’. 
+
+After initializing the starting directory, we parse the string using strtok_r, 
+using the returned token as the subdirectory name, and we open each directory 
+along the way, if possible, and close the previous one. When we get to the end, 
+we store the final token in filename, and return the last directory opened. 
+
+As an example, given ‘/foo/bar/hello.c’ , we would start at the root, find the 
+directory ‘foo’, open it, then close ‘foo’. Then take ‘bar’, find it in ‘foo’,
+open ‘bar’, and close ‘foo’. Then we take ‘hello.c’, and since we cannot parse 
+any more, we store ‘hello.c’ into filename, keep ‘bar’ open, and return the 
+pointer to ‘bar’. 
+
+---- SYNCHRONIZATION ----
+
+>> B4: How do you prevent races on directory entries?  For example,
+>> only one of two simultaneous attempts to remove a single file
+>> should succeed, as should only one of two simultaneous attempts to
+>> create a file with the same name, and so on.
+
+We prevent races by serializing accesses to the same directory. We do this 
+through the dir_lock inside the inode struct. We don’t use the dir struct, 
+since those are ‘views’ of the directory, and different dir structs can refer 
+to the same inode for that directory. Every directory operation attempts to 
+grab the lock for its inode, so a process trying to operate on a directory 
+must wait for another to finish, thus only one of two file removals will 
+succeed, and only one of two file creations in a directory will succeed. 
+
+>> B5: Does your implementation allow a directory to be removed if it
+>> is open by a process or if it is in use as a process's current
+>> working directory?  If so, what happens to that process's future
+>> file system operations?  If not, how do you prevent it?
+
+No, we do not allow it. We prevent this by checking its open count, which must 
+not be greater than 1 (since we open it during removal). We also loop through 
+all threads to check that the directory to remove is not the current working 
+directory of any process (if a thread does not belong to a process then their
+working directory should be the root, which we can’t remove anyways). 
+
+---- RATIONALE ----
+
+>> B6: Explain why you chose to represent the current directory of a
+>> process the way you did.
+
+The current directory of a process is stored in the thread struct as a dir 
+struct. This is because the current directory of a process should always be 
+open, since we must be able to operate it at any time, so it is safe to use a
+dir struct. This also makes it much easier to use relative paths, since the 
+current working directory of a process is always easily accessible. 
+
+                 BUFFER CACHE
+                 ============
+
+---- DATA STRUCTURES ----
+
+>> C1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+#define CACHE_SIZE 64                          /* size our our cache */
+#define MAX_READ_AHEAD_QUEUE 128               /* Limit queue size to prevent 
+                                                    unbounded growth */
+#define UNINITIALIZED_SECTOR ((uint32_t)(-1))  /* constant to represent 
+                                                uninitialized sector numbers */
+
+struct cache_entry {
+    bool valid;             /* Whether cache entry is occupied or not */
+    bool accessed;          /* For clock algorithm */
+    bool dirty;             /* Whether cache entry has been edited */
+    bool loading;           /* For synchronizing writing back dirty blocks */
+    int pins;               /* Prevent eviction of blocks being used */
+
+    block_sector_t sector;
+    char buffer[BLOCK_SECTOR_SIZE];
+    struct sharedlk sl;     /* Protects buffer content */
+    struct lock metadata;   /* Protects cache entry metadata */
+    struct condition load_done; /* signal loading has been set to false */
+};
+	Our cache_entry struct stores all the buffer data, metadata, and 
+    synchronization for a single line of our cache. 
+
+struct read_ahead_entry {
+    block_sector_t sector;
+    struct list_elem elem;
+};
+	The read_ahead_entry struct wraps entries in our list of sectors to bring 
+    into cache as a part of read-ahead functionality.
+
+struct semaphore read_ahead_sema;         /* Signal read-ahead thread */
+struct lock read_ahead_lock;              /* Protect read_ahead_list */
+struct list read_ahead_list;              /* Queue of sectors to read ahead */
+static size_t read_ahead_queue_size = 0;  /* Track queue size */ 
+	These provide the necessary global data and synchronization mechanisms 
+    for the list of sectors to read in as a part of read-ahead.
+
+static struct cache_entry cache[CACHE_SIZE];
+static size_t hand = -1;            /* hand for clock eviction */
+struct lock hand_lock;              /* protects hand */
+struct lock insert_lock;            /* prevents double reads into cache */
+
+---- ALGORITHMS ----
+
+>> C2: Describe how your cache replacement algorithm chooses a cache
+>> block to evict.
+We implement a single-hand, second-chance clock algorithm for eviction of 
+cache blocks. As we pass over the cache, we skip over blocks that are 
+currently pinned or loading.
+
+>> C3: Describe your implementation of write-behind.
+In the initialization of our cache we spawn a helper thread that periodically 
+calls our cache flush function to write the blocks in cache back to disk. We 
+utilize the timer sleep from project 1 to avoid busy waiting. 
+
+>> C4: Describe your implementation of read-ahead.
+In the initialization of our cache we spawn a helper thread that checks for 
+additions to the read-ahead list that is woken using a semaphore, thereby 
+avoiding busy waiting. When a regular cache read is finished, we add a 
+read-ahead entry to the read-ahead list with the sequentially next sector and 
+upping the semaphore that the helper thread waits on. Before adding to the list
+we first ensure this sector is not already on the list, and to avoid using too
+much memory we place a limit on the size of the read ahead list.
+
+---- SYNCHRONIZATION ----
+
+>> C5: When one process is actively reading or writing data in a
+>> buffer cache block, how are other processes prevented from evicting
+>> that block?
+In our cache_entry struct we keep track of a pins counter, such that a cache 
+entry is unable to be evicted when there is at least one pin on it. 
+
+ >> C6: During the eviction of a block from the cache, how are other
+>> processes prevented from attempting to access the block?
+In our cache_entry struct we keep track of a loading flag that is set whenever
+a block is in the process of getting evicted. Looking up blocks in the cache
+will wait on this loading flag before returning, so a process cannot read/write
+on a block until the status of its existence in the cache is solidified.
+
+---- RATIONALE ----
+
+>> C7: Describe a file workload likely to benefit from buffer caching,
+>> and workloads likely to benefit from read-ahead and write-behind.
+A workload that has a small “hot” section of the file that the process is
+constantly reading from and writing to will benefit significantly from buffer
+caching, as it no longer needs to go to disk every time in an expensive I/O
+operation. A workload would benefit from read-ahead greatly if it is streaming
+over a file in sequential order, as the next needed block will preemptively be
+put in the cache. Finally, a workload would benefit from write-behind if it is
+making many edits to the same region of memory, as it saves us from constantly
+having to write back to disk every time the block is edited. 
+
+               SURVEY QUESTIONS
+               ================
+
+Answering these questions is optional, but it will help us improve the
+course in future quarters.  Feel free to tell us anything you
+want--these questions are just to spur your thoughts.  You may also
+choose to respond anonymously in the course evaluations at the end of
+the quarter.
+
+>> In your opinion, was this assignment, or any one of the three problems
+>> in it, too easy or too hard?  Did it take too long or too little time?
+
+>> Did you find that working on a particular part of the assignment gave
+>> you greater insight into some aspect of OS design?
+
+>> Is there some particular fact or hint we should give students in
+>> future quarters to help them solve the problems?  Conversely, did you
+>> find any of our guidance to be misleading?
+
+>> Do you have any suggestions for the TAs to more effectively assist
+>> students in future quarters?
+
+>> Any other comments?
